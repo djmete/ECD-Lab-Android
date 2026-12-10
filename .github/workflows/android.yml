@@ -8,32 +8,107 @@ concurrency:
   cancel-in-progress: false
 jobs:
   apk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare diagnostic folder
+        run: mkdir -p diagnostics
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Unpack source ZIP
+      - name: Validate and unpack source ZIP
+        shell: bash
         run: |
-          test -f source.zip
-          mkdir -p build-src
-          unzip -q source.zip -d build-src
-          test -f build-src/app/build.gradle
+          set -euo pipefail
+          {
+            test -f source.zip || { echo 'Missing source.zip at repository root'; exit 1; }
+            unzip -tq source.zip
+            mkdir -p build-src
+            unzip -q source.zip -d build-src
+            for f in settings.gradle build.gradle app/build.gradle tests/run.sh; do
+              test -f "build-src/$f" || { echo "Missing $f inside source.zip (do not wrap project in a folder)"; exit 1; }
+            done
+            echo 'Source ZIP verified'
+          } 2>&1 | tee diagnostics/source.log
+      - name: Validate existing signing bundle
+        env:
+          ECD_SIGNING_BUNDLE: ${{ secrets.ECD_SIGNING_BUNDLE }}
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, subprocess, pathlib, tempfile, re
+          try:
+              cfg = json.loads(os.environ.pop('ECD_SIGNING_BUNDLE', ''))
+              for field in ('alias', 'storePassword', 'keyPassword', 'keystoreBase64', 'certificateSha256'):
+                  if not isinstance(cfg[field], str) or not cfg[field]:
+                      raise ValueError()
+              if any(c in cfg[k] for k in ('storePassword','keyPassword') for c in ('\n','\r')):
+                  raise ValueError()
+              env = os.environ.copy(); env['ECD_STORE_PASS'] = cfg['storePassword']
+              with tempfile.TemporaryDirectory() as tmp:
+                  ks = pathlib.Path(tmp)/'signing.keystore'
+                  ks.write_bytes(base64.b64decode(cfg['keystoreBase64'],validate=True)); ks.chmod(0o600)
+                  r = subprocess.run(['keytool','-J-Duser.language=en','-list','-v','-keystore',str(ks),'-alias',cfg['alias'],'-storepass:env','ECD_STORE_PASS'],env=env,capture_output=True,text=True,check=True)
+                  m = re.search(r'SHA256:\s*([0-9A-Fa-f:]+)',r.stdout)
+                  if not m or m[1].replace(':','').lower()!=cfg['certificateSha256'].replace(':','').lower():
+                      raise ValueError()
+          except Exception:
+              raise SystemExit('Invalid or missing ECD_SIGNING_BUNDLE. Paste the entire original secretkey.txt JSON into the repository secret. Do not generate another key.') from None
+          print('Signing bundle and certificate verified')
+          PY
       - name: Install SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            test -d "$sdk" || { echo 'Android SDK missing on runner'; exit 1; }
+            echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$manager" ]]; then
+              manager=$(find "$sdk/cmdline-tools" -type f -name sdkmanager -print | sort -V | tail -n 1)
+            fi
+            test -x "$manager" || { echo 'sdkmanager missing'; exit 1; }
+            echo "Using runner SDK: $sdk"
+            missing=()
+            [[ -f "$sdk/platforms/android-35/android.jar" ]] || missing+=('platforms;android-35')
+            [[ -x "$sdk/build-tools/35.0.0/apksigner" && -x "$sdk/build-tools/35.0.0/zipalign" ]] || missing+=('build-tools;35.0.0')
+            if (( ${#missing[@]} )); then
+              # GitHub-hosted SDK licenses are normally preaccepted. Ignore only yes SIGPIPE.
+              set +e
+              yes | "$manager" --sdk_root="$sdk" --licenses
+              license_status=${PIPESTATUS[1]}
+              set -e
+              (( license_status == 0 )) || exit "$license_status"
+              "$manager" --sdk_root="$sdk" --install "${missing[@]}"
+            else
+              echo 'Required SDK packages are already installed; skipping downloads.'
+            fi
+            test -f "$sdk/platforms/android-35/android.jar"
+            test -x "$sdk/build-tools/35.0.0/apksigner"
+            test -x "$sdk/build-tools/35.0.0/zipalign"
+          } 2>&1 | tee diagnostics/sdk.log
       - name: Host tests
         working-directory: build-src
-        run: bash tests/run.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tests/run.sh 2>&1 | tee ../diagnostics/host-tests.log
       - name: Build unsigned APK
         working-directory: build-src
-        run: gradle --no-daemon :app:assembleRelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --version 2>&1 | tee ../diagnostics/gradle-version.log
+          gradle --no-daemon --stacktrace --console=plain :app:assembleRelease 2>&1 | tee ../diagnostics/gradle-build.log
+          test -f app/build/outputs/apk/release/app-release-unsigned.apk
       - name: Sign and verify permanent APK
         env:
           ECD_SIGNING_BUNDLE: ${{ secrets.ECD_SIGNING_BUNDLE }}
@@ -74,3 +149,11 @@ jobs:
           name: ECD-Lab-signed-APK
           path: dist/
           if-no-files-found: error
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ECD-Lab-build-diagnostics
+          path: diagnostics/*.log
+          if-no-files-found: ignore
+          retention-days: 7
